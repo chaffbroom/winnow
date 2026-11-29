@@ -7391,8 +7391,8 @@ var BRAND = {
   sourceActionRef: "chaffbroom/chaffbroom/winnow@v0",
   /** Default config file name, at the repository root. */
   configFile: ".winnow.yml",
-  version: "0.4.0",
-  userAgent: "chaffbroom-winnow/0.4.0 (+https://github.com/chaffbroom/chaffbroom/tree/main/winnow#readme)"
+  version: "0.4.1",
+  userAgent: "chaffbroom-winnow/0.4.1 (+https://github.com/chaffbroom/chaffbroom/tree/main/winnow#readme)"
 };
 
 // src/config.ts
@@ -7814,14 +7814,20 @@ var BitbucketPrs = class {
     }
     return p;
   }
+  /**
+   * PRs whose source branch is `branch` IN THIS REPOSITORY, open preferred. A fork's PR from a
+   * branch of the same name (merged or declined) must never decide this repository's preview: the
+   * query asks for this repository as the source, and the answer is checked again; a record
+   * without a source branch or repository never counts.
+   */
   findByBranch(branch) {
     let p = this.byBranch.get(branch);
     if (!p) {
-      const q = `source.branch.name = ${JSON.stringify(branch)}`;
+      const q = `source.branch.name = ${JSON.stringify(branch)} AND source.repository.full_name = ${JSON.stringify(this.path)}`;
       const states = ALL_STATES.map((s) => `&state=${s}`).join("");
       const url = `${this.repo}/pullrequests${qs({ q, sort: "-updated_on", pagelen: 20 })}${states}`;
       p = this.get(url).then((res) => {
-        const list = (res?.values ?? []).filter((x) => x.source?.branch?.name === void 0 || x.source.branch.name === branch);
+        const list = (res?.values ?? []).filter((x) => x.source?.branch?.name === branch && x.source.repository?.full_name?.toLowerCase() === this.path.toLowerCase());
         const pick = list.find((x) => x.state === "OPEN") ?? list[0];
         return pick ? bbInfo(pick) : null;
       });
@@ -8001,16 +8007,22 @@ var GitLabMrs = class {
   byNumber = /* @__PURE__ */ new Map();
   byBranch = /* @__PURE__ */ new Map();
   access = null;
+  /** The project's numeric id, from GET /projects/:id: a branch lookup only accepts MRs from it. */
+  projectId = null;
   headers;
   project;
   get(url) {
     return requestJson(this.fetchFn, url, { headers: this.headers, redirect: "error" });
   }
-  repoAccess() {
-    this.access ??= this.get(this.project).then(
-      () => true,
-      () => false
+  id() {
+    this.projectId ??= this.get(this.project).then(
+      (p) => typeof p?.id === "number" ? p.id : void 0,
+      () => void 0
     );
+    return this.projectId;
+  }
+  repoAccess() {
+    this.access ??= this.id().then((id) => id !== void 0);
     return this.access;
   }
   getPull(iid) {
@@ -8024,13 +8036,20 @@ var GitLabMrs = class {
     }
     return p;
   }
-  /** Merge requests whose source branch is `branch` (from this project or a fork), open preferred. */
+  /**
+   * Merge requests whose source branch is `branch` IN THIS PROJECT, open preferred. A fork can
+   * have a branch of the same name, and its merged or closed MR must never decide this project's
+   * preview, so an MR counts only when its `source_project_id` is this project's id (and a
+   * record without a source branch or project never counts). GitLab names no fork owner the way
+   * GitHub's `owner:branch` does, so fork MRs are found only through an explicit MR number.
+   */
   findByBranch(branch) {
     let p = this.byBranch.get(branch);
     if (!p) {
-      const url = `${this.project}/merge_requests${qs({ source_branch: branch, state: "all", order_by: "updated_at", sort: "desc", per_page: 20 })}`;
-      p = this.get(url).then((list) => {
-        const exact = (list ?? []).filter((m) => m.source_branch === void 0 || m.source_branch === branch);
+      const url = `${this.project}/merge_requests${qs({ source_branch: branch, state: "all", order_by: "updated_at", sort: "desc", per_page: 100 })}`;
+      p = Promise.all([this.id(), this.get(url)]).then(([id, list]) => {
+        if (id === void 0) throw new Error("GitLab project id unknown (GET /projects/:id failed)");
+        const exact = (list ?? []).filter((m) => m.source_branch === branch && m.source_project_id === id);
         const pick = exact.find((m) => m.state === "opened" || m.state === "locked") ?? exact[0];
         return pick ? mrInfo(pick) : null;
       });
